@@ -68,6 +68,30 @@ def close_db(error):
         db.close()
 
 
+def ensure_session_nonce_column(db):
+    cols = {r[1] for r in db.execute("PRAGMA table_info(users)").fetchall()}
+    if "session_nonce" not in cols:
+        db.execute("ALTER TABLE users ADD COLUMN session_nonce TEXT")
+        db.commit()
+
+
+def has_valid_session():
+    user_id = session.get("user_id")
+    nonce = session.get("session_nonce")
+    if not user_id or not nonce:
+        return False
+    db = get_db()
+    ensure_session_nonce_column(db)
+    row = db.execute(
+        "SELECT session_nonce FROM users WHERE id = ?",
+        (user_id,),
+    ).fetchone()
+    if not row or not row["session_nonce"] or row["session_nonce"] != nonce:
+        session.clear()
+        return False
+    return True
+
+
 def init_db():
     db = sqlite3.connect(DB_PATH)
     db.executescript(
@@ -76,7 +100,8 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL,
-            reset_token TEXT
+            reset_token TEXT,
+            session_nonce TEXT
         );
 
         CREATE TABLE IF NOT EXISTS borrowers (
@@ -90,6 +115,7 @@ def init_db():
         );
         """
     )
+    ensure_session_nonce_column(db)
     existing_user = db.execute("SELECT id FROM users WHERE username = ?", ("officer_demo",)).fetchone()
     if not existing_user:
         db.execute(
@@ -113,7 +139,7 @@ def render_page(title, body_html, message=None, is_error=False):
 
 @app.route("/")
 def index():
-    if session.get("user_id"):
+    if has_valid_session():
         return redirect(url_for("borrowers_list"))
     return redirect(url_for("login"))
 
@@ -160,13 +186,19 @@ def login():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         db = get_db()
+        ensure_session_nonce_column(db)
         user = db.execute(
             "SELECT id, username, password_hash FROM users WHERE username = ?",
             (username,),
         ).fetchone()
         if user and check_password_hash(user["password_hash"], password):
+            nonce = secrets.token_hex(16)
+            db.execute("UPDATE users SET session_nonce = ? WHERE id = ?", (nonce, user["id"]))
+            db.commit()
+            session.clear()
             session["user_id"] = user["id"]
             session["username"] = user["username"]
+            session["session_nonce"] = nonce
             return redirect(url_for("borrowers_list"))
         message = "Invalid username or password."
         is_error = True
@@ -211,7 +243,7 @@ def reset_password():
             ).fetchone()
             if matched and new_password:
                 db.execute(
-                    "UPDATE users SET password_hash = ?, reset_token = NULL WHERE id = ?",
+                    "UPDATE users SET password_hash = ?, reset_token = NULL, session_nonce = NULL WHERE id = ?",
                     (generate_password_hash(new_password), matched["id"]),
                 )
                 db.commit()
@@ -242,12 +274,20 @@ def reset_password():
 
 @app.route("/logout")
 def logout():
+    user_id = session.get("user_id")
+    if user_id:
+        db = get_db()
+        ensure_session_nonce_column(db)
+        db.execute("UPDATE users SET session_nonce = NULL WHERE id = ?", (user_id,))
+        db.commit()
     session.clear()
     return redirect(url_for("login"))
 
 
 @app.route("/borrowers")
 def borrowers_list():
+    if not has_valid_session():
+        return redirect(url_for("login"))
     db = get_db()
     rows = db.execute(
         "SELECT id, full_name, sample_national_id, loan_amount, repayment_status FROM borrowers ORDER BY id"
@@ -275,6 +315,9 @@ def borrowers_list():
 
 @app.route("/borrower/<int:borrower_id>")
 def borrower_detail(borrower_id):
+    if not has_valid_session():
+        return redirect(url_for("login"))
+
     db = get_db()
     row = db.execute(
         "SELECT id, full_name, sample_national_id, sample_bank_account, loan_amount, repayment_status, notes "
