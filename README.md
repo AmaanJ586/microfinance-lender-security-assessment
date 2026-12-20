@@ -8,6 +8,12 @@
 
 **Incident Runbook (Task 5):** See [incident-runbook.md](incident-runbook.md) for roles, containment steps, evidence handling, board communication, and the local staging.
 
+**Monitoring Playbook (Task 6):** See [monitoring-playbook.md](monitoring-playbook.md) for alert rules, KPIs, and response procedures.
+
+**Final Report (Task 6):** See [final-report.md](final-report.md) for the executive summary, ranked findings, and handover links.
+
+**Demo Recording (2–3 min):** `PASTE_PUBLIC_DEMO_OR_PAGES_URL_HERE`
+
 > **Synthetic Data & Lab Isolation Notice:** All data in this lab—including sample borrowers, national IDs, bank accounts, and user accounts—is **generated sample data only**. No real borrower records or production systems exist in this repository or environment, and all testing stays strictly within the local lab (`127.0.0.1`).
 
 ---

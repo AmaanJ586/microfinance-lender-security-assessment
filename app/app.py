@@ -1,3 +1,5 @@
+import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -6,9 +8,35 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "lending_lab.db")
+ALERT_LOG_PATH = os.path.join(BASE_DIR, "alerts.log")
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("LAB_SECRET_KEY", "lab-dev-secret-change-me")
+
+alert_logger = logging.getLogger("lab_alerts")
+if not alert_logger.handlers:
+    alert_logger.setLevel(logging.INFO)
+    fh = logging.FileHandler(ALERT_LOG_PATH, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(message)s"))
+    alert_logger.addHandler(fh)
+
+
+def emit_alert(rule_id, severity, reason):
+    payload = {
+        "rule": rule_id,
+        "severity": severity,
+        "path": request.path,
+        "method": request.method,
+        "remote_addr": request.remote_addr,
+        "reason": reason,
+    }
+    alert_logger.info(json.dumps(payload))
+
+
+def _has_probe_marker(value):
+    lowered = (value or "").lower()
+    return any(token in lowered for token in ("'", " or ", "--", "<script", "onerror="))
+
 
 LAYOUT = """
 <!doctype html>
@@ -78,15 +106,20 @@ def ensure_session_nonce_column(db):
 def has_valid_session():
     user_id = session.get("user_id")
     nonce = session.get("session_nonce")
-    if not user_id or not nonce:
+    if not user_id:
+        emit_alert("ALERT-01", "HIGH", "Unauthenticated access attempt to protected borrower route")
         return False
+    if not nonce:
+        emit_alert("ALERT-02", "HIGH", "Session cookie missing nonce")
+        return False
+
     db = get_db()
     ensure_session_nonce_column(db)
     row = db.execute(
-        "SELECT session_nonce FROM users WHERE id = ?",
-        (user_id,),
+        "SELECT session_nonce FROM users WHERE id = ?", (user_id,)
     ).fetchone()
     if not row or not row["session_nonce"] or row["session_nonce"] != nonce:
+        emit_alert("ALERT-02", "HIGH", "Stale or replayed session cookie rejected")
         session.clear()
         return False
     return True
@@ -137,6 +170,13 @@ def render_page(title, body_html, message=None, is_error=False):
     )
 
 
+@app.errorhandler(404)
+def handle_404(error):
+    if request.path.startswith("/api/"):
+        emit_alert("ALERT-04", "LOW", "Probe against non-existent API endpoint")
+    return render_page("Not Found", "<h1>Not Found</h1>", message="Page not found.", is_error=True), 404
+
+
 @app.route("/")
 def index():
     if has_valid_session():
@@ -185,6 +225,8 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
+        if _has_probe_marker(username):
+            emit_alert("ALERT-03", "MEDIUM", "SQLi/XSS probe marker in login username")
         db = get_db()
         ensure_session_nonce_column(db)
         user = db.execute(
@@ -223,6 +265,8 @@ def reset_password():
     if request.method == "POST":
         action = request.form.get("action", "request_token")
         username = request.form.get("username", "").strip()
+        if _has_probe_marker(username) or _has_probe_marker(request.form.get("token", "")):
+            emit_alert("ALERT-03", "MEDIUM", "Probe marker in password reset input")
         db = get_db()
         user = db.execute("SELECT id, username FROM users WHERE username = ?", (username,)).fetchone()
 
